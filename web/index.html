@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NIDS Sentinel — Console d'analyse réseau</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">NIDS</span>
+      <div class="brand-sep" aria-hidden="true"></div>
+      <div>
+        <h1>NIDS Sentinel</h1>
+        <p class="subtitle">Paquets et flux · Signatures / Anomalies · Trafic TLS</p>
+      </div>
+    </div>
+    <div class="header-status">
+      <span id="sse-status" class="pill pill-live">● Flux SSE actif</span>
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="realtime">Temps réel</button>
+        <button class="tab" data-tab="benchmark">Benchmark chiffré</button>
+        <button class="tab" data-tab="pcap">Analyse PCAP</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: REALTIME -->
+    <section id="tab-realtime" class="tab-panel active">
+      <section class="control-bar card">
+        <div class="control-group">
+          <button id="btn-toggle-run" class="btn btn-primary">Pause</button>
+          <button id="btn-reset" class="btn btn-ghost">Réinitialiser</button>
+          <label class="switch-label">
+            <input type="checkbox" id="chk-encrypted" />
+            <span>Trafic chiffré (TLS 1.3)</span>
+          </label>
+          <label class="range-label">
+            Débit
+            <input type="range" id="rng-rate" min="0.5" max="3.0" step="0.5" value="1.0" />
+            <span id="rate-val" class="mono">1.0x</span>
+          </label>
+        </div>
+        <div class="control-group inject-group">
+          <span class="group-title">Injection :</span>
+          <button class="btn btn-normal" data-inject="normal">Normal</button>
+          <button class="btn btn-scan" data-inject="scan">Scan ports</button>
+          <button class="btn btn-dos" data-inject="dos">DoS</button>
+          <button class="btn btn-suspicious" data-inject="suspicious_beacon">Balise C2</button>
+          <button class="btn btn-suspicious" data-inject="suspicious_exfil">Exfiltration</button>
+          <button class="btn btn-suspicious" data-inject="suspicious_exploit">Exploit SQLi/RCE</button>
+        </div>
+      </section>
+
+      <section class="kpi-grid">
+        <div class="card kpi">
+          <span class="kpi-label">Paquets analysés</span>
+          <strong id="kpi-packets" class="kpi-value">0</strong>
+          <span id="kpi-bytes" class="kpi-sub">0 Ko traités</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Part chiffrée (TLS)</span>
+          <strong id="kpi-enc-pct" class="kpi-value">0%</strong>
+          <span id="kpi-enc-sub" class="kpi-sub">0 chiffrés / 0 en clair</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Signatures — Rappel / F1</span>
+          <strong id="kpi-sig-f1" class="kpi-value">0%</strong>
+          <span id="kpi-sig-sub" class="kpi-sub">Latence moy : 0 ms</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Anomalies — Rappel / F1</span>
+          <strong id="kpi-ano-f1" class="kpi-value">0%</strong>
+          <span id="kpi-ano-sub" class="kpi-sub">Latence moy : 0 ms</span>
+        </div>
+      </section>
+
+      <section class="charts-grid">
+        <div class="card chart-card wide">
+          <div class="card-header">
+            <h2>Trafic par fenêtre (0,5 s)</h2>
+            <div class="legend">
+              <span class="dot normal">Normal</span>
+              <span class="dot scan">Scan</span>
+              <span class="dot dos">DoS</span>
+              <span class="dot suspicious">Suspect</span>
+              <span class="dot score">Score anomalie</span>
+            </div>
+          </div>
+          <canvas id="canvas-timeline" width="840" height="240"></canvas>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-header">
+            <h2>Signatures vs Anomalies</h2>
+          </div>
+          <canvas id="canvas-compare" width="440" height="240"></canvas>
+        </div>
+      </section>
+
+      <section class="charts-grid-secondary">
+        <div class="card chart-card">
+          <div class="card-header">
+            <h2>Répartition classes et protocoles</h2>
+          </div>
+          <canvas id="canvas-classes" width="420" height="205"></canvas>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Concordance des moteurs</h2>
+          </div>
+          <div id="agreement-box" class="agreement-grid">
+            <div class="agree-item"><span>Détectés par les deux</span><strong id="ag-both">0</strong></div>
+            <div class="agree-item"><span>Signatures seules</span><strong id="ag-sig">0</strong></div>
+            <div class="agree-item"><span>Anomalies seules</span><strong id="ag-ano">0</strong></div>
+            <div class="agree-item"><span>Non détectés (FN)</span><strong id="ag-miss">0</strong></div>
+          </div>
+          <div class="card-sub-note">
+            Les charges chiffrées (balises C2, exfiltration, inondation TLS) restent opaques pour les règles DPI et sont repérées via les métadonnées de flux.
+          </div>
+        </div>
+      </section>
+
+      <section class="tables-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>Journal des alertes</h2>
+            <select id="filter-engine" class="select-input">
+              <option value="ALL">Tous les moteurs</option>
+              <option value="SIGNATURE">Signatures</option>
+              <option value="ANOMALY">Anomalies</option>
+            </select>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Moteur</th>
+                  <th>Classe</th>
+                  <th>Règle / Modèle</th>
+                  <th>Flux</th>
+                  <th>TLS</th>
+                  <th>Motif</th>
+                </tr>
+              </thead>
+              <tbody id="alerts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Flux actifs (5-tuple et métadonnées)</h2>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Flux</th>
+                  <th>Pkts / PPS</th>
+                  <th>Chiffrement / SNI</th>
+                  <th>IAT CV</th>
+                  <th>Verdict SIG</th>
+                  <th>Verdict ANO</th>
+                </tr>
+              </thead>
+              <tbody id="flows-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- TAB 2: ENCRYPTED BENCHMARK -->
+    <section id="tab-benchmark" class="tab-panel">
+      <div class="card benchmark-header">
+        <div>
+          <h2>Comparatif trafic en clair vs trafic chiffré (TLS 1.2/1.3)</h2>
+          <p class="muted">
+            Mesure la précision, le rappel, le score F1, le taux de faux positifs, le débit et la latence p95 sur des scénarios équivalents en clair et sous TLS.
+          </p>
+        </div>
+        <div class="bench-actions">
+          <label class="bench-label">Tours :
+            <input type="number" id="bench-rounds" value="18" min="6" max="40" class="num-input" />
+          </label>
+          <button id="btn-run-benchmark" class="btn btn-primary">Lancer le benchmark</button>
+        </div>
+      </div>
+
+      <div id="bench-summary-grid" class="kpi-grid">
+        <div class="card kpi">
+          <span class="kpi-label">Rappel Signatures (Clair → Chiffré)</span>
+          <strong id="b-sig-drop" class="kpi-value">—</strong>
+          <span id="b-sig-drop-sub" class="kpi-sub">En attente d'exécution</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Rappel Anomalies (Clair → Chiffré)</span>
+          <strong id="b-ano-delta" class="kpi-value">—</strong>
+          <span id="b-ano-delta-sub" class="kpi-sub">Basé sur les métadonnées de flux</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Débit traitement (Clair)</span>
+          <strong id="b-clear-pps" class="kpi-value">—</strong>
+          <span id="b-clear-mbps" class="kpi-sub">—</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Débit traitement (Chiffré TLS)</span>
+          <strong id="b-enc-pps" class="kpi-value">—</strong>
+          <span id="b-enc-mbps" class="kpi-sub">—</span>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="card chart-card">
+          <div class="card-header"><h2>Rappel global : clair vs chiffré</h2></div>
+          <canvas id="canvas-bench-recall" width="560" height="250"></canvas>
+        </div>
+        <div class="card chart-card">
+          <div class="card-header"><h2>Rappel par classe en trafic chiffré</h2></div>
+          <canvas id="canvas-bench-classes" width="560" height="250"></canvas>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h2>Détail des métriques</h2></div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Configuration</th>
+                <th>Précision</th>
+                <th>Rappel</th>
+                <th>F1-Score</th>
+                <th>FPR</th>
+                <th>Latence moy (ms)</th>
+                <th>Latence p95 (ms)</th>
+              </tr>
+            </thead>
+            <tbody id="bench-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PCAP ANALYZER -->
+    <section id="tab-pcap" class="tab-panel">
+      <div class="card pcap-box">
+        <div>
+          <h2>Inspection d'une capture libpcap (.pcap)</h2>
+          <p class="muted">
+            Chargez un fichier Ethernet/IPv4 <code>.pcap</code> pour reconstruire les flux, extraire les champs TLS (SNI, JA3) et comparer les alertes des deux moteurs.
+          </p>
+        </div>
+        <div class="pcap-actions">
+          <a href="/api/sample-pcap" class="btn btn-ghost">Télécharger un exemple .pcap</a>
+          <label class="btn btn-primary file-btn">
+            Importer un fichier .pcap
+            <input type="file" id="pcap-file" accept=".pcap,.cap" hidden />
+          </label>
+        </div>
+      </div>
+
+      <div id="pcap-results" class="pcap-results hidden">
+        <div class="kpi-grid">
+          <div class="card kpi"><span class="kpi-label">Paquets lus</span><strong id="p-pkts" class="kpi-value">0</strong></div>
+          <div class="card kpi"><span class="kpi-label">Paquets chiffrés TLS</span><strong id="p-enc" class="kpi-value">0</strong></div>
+          <div class="card kpi"><span class="kpi-label">Flux reconstruits</span><strong id="p-flows" class="kpi-value">0</strong></div>
+          <div class="card kpi"><span class="kpi-label">Alertes générées</span><strong id="p-alerts" class="kpi-value">0</strong></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h2>Alertes relevées dans la capture</h2></div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Moteur</th>
+                  <th>Classe</th>
+                  <th>Règle / Modèle</th>
+                  <th>Flux</th>
+                  <th>TLS</th>
+                  <th>Motif</th>
+                </tr>
+              </thead>
+              <tbody id="pcap-alerts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>NIDS Sentinel</span>
+    <span class="footer-sep">·</span>
+    <span class="mono">v1.0.0</span>
+    <span class="footer-sep">·</span>
+    <span class="mono">2026-11-29</span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

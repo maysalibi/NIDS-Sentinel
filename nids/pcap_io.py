@@ -3,12 +3,42 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import math
 import socket
 import struct
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
 from .models import PacketRecord, TLSMetadata
+
+logger = logging.getLogger(__name__)
+
+# Maximum sanity limit for a single PCAP record (256 KiB, covers jumbo frames + TSO)
+_MAX_RECORD_LEN = 262_144
+
+
+@dataclass(slots=True)
+class PcapParseStats:
+    """Diagnostics collected while parsing a libpcap stream."""
+
+    total_records: int = 0
+    parsed_packets: int = 0
+    malformed_packets: int = 0
+    unsupported_packets: int = 0
+    truncated_records: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "total_records": self.total_records,
+            "parsed_packets": self.parsed_packets,
+            "malformed_packets": self.malformed_packets,
+            "unsupported_packets": self.unsupported_packets,
+            "truncated_records": self.truncated_records,
+            "warnings": list(self.warnings[:20]),
+        }
 
 # Standard libpcap magic numbers
 _PCAP_MAGIC_LE_US = 0xA1B2C3D4
@@ -80,6 +110,8 @@ def parse_tls_record(payload: bytes) -> TLSMetadata | None:
         if offset >= len(payload):
             return TLSMetadata(version=ver_str, cipher_count=len(ciphers))
         comp_len = payload[offset]
+        if offset + 1 + comp_len > len(payload):
+            return TLSMetadata(version=ver_str, cipher_count=len(ciphers))
         offset += 1 + comp_len
 
         sni = ""
@@ -153,12 +185,18 @@ def build_tls_client_hello(sni: str, ciphers: list[int] | None = None, extension
 
 
 def parse_ethernet_frame(raw: bytes, timestamp: float) -> PacketRecord | None:
-    """Decode an Ethernet II / IPv4 / (TCP|UDP|ICMP) raw frame into a PacketRecord."""
+    """Decode an Ethernet II / IPv4 / (TCP|UDP|ICMP) raw frame into a PacketRecord.
+
+    Returns None for unsupported link/network protocols (e.g. ARP, IPv6) or malformed headers.
+    """
+    if not math.isfinite(timestamp) or timestamp < 0:
+        logger.warning("Invalid packet timestamp: %r", timestamp)
+        return None
     if len(raw) < 34:
         return None
     eth_type = struct.unpack("!H", raw[12:14])[0]
     ip_offset = 14
-    if eth_type == 0x8100 and len(raw) >= 38:  # 802.1Q VLAN tag
+    if eth_type in (0x8100, 0x88A8) and len(raw) >= 38:  # 802.1Q / QinQ VLAN tag
         eth_type = struct.unpack("!H", raw[16:18])[0]
         ip_offset = 18
     if eth_type != 0x0800:  # IPv4 only
@@ -168,10 +206,20 @@ def parse_ethernet_frame(raw: bytes, timestamp: float) -> PacketRecord | None:
     if (ver_ihl >> 4) != 4:
         return None
     ihl = (ver_ihl & 0x0F) * 4
-    if len(raw) < ip_offset + ihl:
+    if ihl < 20 or len(raw) < ip_offset + ihl:
+        logger.debug("Malformed IPv4 IHL=%d in frame of %d bytes", ihl, len(raw))
         return None
 
     total_len = struct.unpack("!H", raw[ip_offset + 2 : ip_offset + 4])[0]
+    if total_len >= ihl:
+        ip_end = min(len(raw), ip_offset + total_len)
+    else:
+        # Handle TSO/GSO frames where IP total_len may be 0
+        if total_len != 0:
+            logger.debug("Malformed IPv4 total_len=%d < ihl=%d", total_len, ihl)
+            return None
+        ip_end = len(raw)
+
     proto_num = raw[ip_offset + 9]
     src_ip = socket.inet_ntoa(raw[ip_offset + 12 : ip_offset + 16])
     dst_ip = socket.inet_ntoa(raw[ip_offset + 16 : ip_offset + 20])
@@ -183,19 +231,32 @@ def parse_ethernet_frame(raw: bytes, timestamp: float) -> PacketRecord | None:
     payload = b""
     protocol = "OTHER"
 
-    if proto_num == 6 and len(raw) >= l4_offset + 20:
+    if proto_num == 6:
+        if ip_end < l4_offset + 20:
+            logger.debug("Truncated TCP header (%d < %d)", ip_end, l4_offset + 20)
+            return None
         protocol = "TCP"
         src_port, dst_port = struct.unpack("!HH", raw[l4_offset : l4_offset + 4])
         data_offset = ((raw[l4_offset + 12] >> 4) & 0x0F) * 4
+        if data_offset < 20 or l4_offset + data_offset > ip_end:
+            logger.debug("Invalid TCP data_offset=%d (ip_end=%d)", data_offset, ip_end)
+            return None
         tcp_flags = raw[l4_offset + 13]
-        payload = raw[l4_offset + data_offset :]
-    elif proto_num == 17 and len(raw) >= l4_offset + 8:
+        payload = raw[l4_offset + data_offset : ip_end]
+    elif proto_num == 17:
+        if ip_end < l4_offset + 8:
+            logger.debug("Truncated UDP header (%d < %d)", ip_end, l4_offset + 8)
+            return None
         protocol = "UDP"
-        src_port, dst_port = struct.unpack("!HH", raw[l4_offset : l4_offset + 4])
-        payload = raw[l4_offset + 8 :]
-    elif proto_num == 1 and len(raw) >= l4_offset + 4:
+        src_port, dst_port, udp_len = struct.unpack("!HHH", raw[l4_offset : l4_offset + 6])
+        udp_end = min(ip_end, l4_offset + udp_len) if udp_len >= 8 else ip_end
+        payload = raw[l4_offset + 8 : udp_end]
+    elif proto_num == 1:
+        if ip_end < l4_offset + 4:
+            logger.debug("Truncated ICMP header (%d < %d)", ip_end, l4_offset + 4)
+            return None
         protocol = "ICMP"
-        payload = raw[l4_offset + 4 :]
+        payload = raw[l4_offset + 4 : ip_end]
 
     tls_meta = parse_tls_record(payload) if protocol == "TCP" and payload else None
     is_encrypted = tls_meta is not None or dst_port in (443, 8443, 993, 995) or src_port in (443, 8443)
@@ -207,7 +268,7 @@ def parse_ethernet_frame(raw: bytes, timestamp: float) -> PacketRecord | None:
         src_port=src_port,
         dst_port=dst_port,
         protocol=protocol,
-        length=max(total_len, len(raw) - ip_offset),
+        length=max(total_len, ip_end - ip_offset),
         tcp_flags=tcp_flags,
         payload=payload,
         is_encrypted=is_encrypted,
@@ -265,8 +326,8 @@ def encode_ethernet_frame(pkt: PacketRecord) -> bytes:
     return eth_hdr + ip_hdr + l4_hdr + payload
 
 
-def read_pcap_bytes(data: bytes) -> list[PacketRecord]:
-    """Read packets from raw bytes of a standard .pcap file."""
+def read_pcap_bytes_with_stats(data: bytes) -> tuple[list[PacketRecord], PcapParseStats]:
+    """Read packets from raw bytes of a standard .pcap file and return parse diagnostics."""
     if len(data) < 24:
         raise ValueError("Invalid PCAP file: header shorter than 24 bytes")
 
@@ -286,18 +347,50 @@ def read_pcap_bytes(data: bytes) -> list[PacketRecord]:
     if link_type != 1:
         raise ValueError(f"Unsupported PCAP link-layer type {link_type}; only Ethernet (1) is supported")
 
+    stats = PcapParseStats()
     packets: list[PacketRecord] = []
     offset = 24
     while offset + 16 <= len(data):
-        ts_sec, ts_sub, incl_len, _ = struct.unpack(f"{endian}IIII", data[offset : offset + 16])
+        ts_sec, ts_sub, incl_len, orig_len = struct.unpack(f"{endian}IIII", data[offset : offset + 16])
         offset += 16
+        stats.total_records += 1
+        if incl_len > _MAX_RECORD_LEN:
+            stats.malformed_packets += 1
+            stats.warnings.append(f"Record #{stats.total_records}: oversized incl_len={incl_len}")
+            logger.warning("Aborting PCAP parse at record %d: incl_len=%d exceeds limit", stats.total_records, incl_len)
+            break
         if offset + incl_len > len(data):
+            stats.truncated_records += 1
+            stats.warnings.append(f"Record #{stats.total_records}: truncated at EOF (needed {incl_len} bytes)")
             break
         raw_frame = data[offset : offset + incl_len]
         offset += incl_len
+
+        if incl_len < orig_len and orig_len > 0:
+            stats.truncated_records += 1
+
+        # Quick EtherType check to distinguish unsupported L2/L3 from malformed IPv4/L4
+        if len(raw_frame) >= 14:
+            eth_type = struct.unpack("!H", raw_frame[12:14])[0]
+            if eth_type in (0x8100, 0x88A8) and len(raw_frame) >= 18:
+                eth_type = struct.unpack("!H", raw_frame[16:18])[0]
+            if eth_type != 0x0800:
+                stats.unsupported_packets += 1
+                continue
+
         pkt = parse_ethernet_frame(raw_frame, ts_sec + ts_sub / ts_div)
         if pkt is not None:
             packets.append(pkt)
+            stats.parsed_packets += 1
+        else:
+            stats.malformed_packets += 1
+
+    return packets, stats
+
+
+def read_pcap_bytes(data: bytes) -> list[PacketRecord]:
+    """Read packets from raw bytes of a standard .pcap file."""
+    packets, _ = read_pcap_bytes_with_stats(data)
     return packets
 
 

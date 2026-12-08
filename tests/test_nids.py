@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import json
+import struct
 import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from nids.anomaly_engine import AnomalyDetector
+from nids.anomaly_engine import AnomalyDetector, _extract_vector
 from nids.benchmark import run_encrypted_benchmark
+from nids.correlator import correlate_outcomes, noisy_or_confidence
 from nids.flow_tracker import FlowTracker
-from nids.models import PacketRecord, TrafficClass
-from nids.pcap_io import build_tls_client_hello, parse_tls_record, read_pcap_file, write_pcap_file
+from nids.models import AssessmentStatus, PacketRecord, TrafficClass
+from nids.pcap_io import (
+    build_tls_client_hello,
+    parse_ethernet_frame,
+    parse_tls_record,
+    read_pcap_bytes_with_stats,
+    read_pcap_file,
+    write_pcap_file,
+)
+from nids.reporting import build_csv_report_bytes, build_json_report
 from nids.server import LiveNIDSEngine, _make_handler
 from nids.signature_engine import SignatureDetector
 from nids.traffic_generator import TrafficGenerator
@@ -153,16 +164,176 @@ class TestHTTPServerAPI(unittest.TestCase):
             req_pcap = Request(
                 f"{base}/api/analyze-pcap",
                 data=pcap_bytes,
-                headers={"Content-Type": "application/octet-stream"},
+                headers={"Content-Type": "application/octet-stream", "X-Filename": "sample.pcap"},
                 method="POST",
             )
             with urlopen(req_pcap, timeout=5) as resp:
                 rep = json.loads(resp.read().decode("utf-8"))
                 self.assertGreater(rep["packet_count"], 10)
                 self.assertGreater(rep["flow_count"], 1)
+                self.assertIn("parse_stats", rep)
+                self.assertIn("analytics", rep)
+
+            # New endpoints: health, rules, reports, favicon
+            with urlopen(f"{base}/api/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                health = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(health["backend_available"])
+
+            with urlopen(f"{base}/api/rules", timeout=3) as resp:
+                rules_data = json.loads(resp.read().decode("utf-8"))
+                self.assertGreaterEqual(len(rules_data["rules"]), 10)
+
+            with urlopen(f"{base}/api/pcap-report?format=json", timeout=3) as resp:
+                json_rep = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(json_rep["report_metadata"]["source_filename"], "sample.pcap")
+
+            with urlopen(f"{base}/api/pcap-report?format=csv", timeout=3) as resp:
+                csv_text = resp.read().decode("utf-8")
+                self.assertIn("alert_id,timestamp,engine", csv_text)
+
+            with urlopen(f"{base}/favicon.svg", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("image/svg+xml", resp.headers.get("Content-Type", ""))
+
+            # Invalid JSON returns 400
+            bad_req = Request(
+                f"{base}/api/control",
+                data=b"{not-json",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(bad_req, timeout=3)
+            self.assertEqual(ctx.exception.code, 400)
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class TestHardenedParsingAndFlows(unittest.TestCase):
+    def test_malformed_and_unsupported_packets(self) -> None:
+        # Truncated frame (< 34 bytes)
+        self.assertIsNone(parse_ethernet_frame(b"\x00" * 20, 100.0))
+        # Negative timestamp
+        self.assertIsNone(parse_ethernet_frame(b"\x00" * 60, -1.0))
+        # Unsupported ARP frame (0x0806)
+        arp_frame = b"\xff" * 12 + struct.pack("!H", 0x0806) + b"\x00" * 28
+        self.assertIsNone(parse_ethernet_frame(arp_frame, 100.0))
+        # Malformed IPv4 IHL=2 (< 20 bytes)
+        bad_ihl = b"\x00" * 12 + struct.pack("!H", 0x0800) + bytes([0x42]) + b"\x00" * 30
+        self.assertIsNone(parse_ethernet_frame(bad_ihl, 100.0))
+
+    def test_pcap_parse_stats_handles_truncated_and_arp(self) -> None:
+        hdr = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+        arp_frame = b"\xff" * 12 + struct.pack("!H", 0x0806) + b"\x00" * 28
+        rec_arp = struct.pack("<IIII", 1700000000, 0, len(arp_frame), len(arp_frame)) + arp_frame
+        trunc_rec = struct.pack("<IIII", 1700000001, 0, 100, 100) + b"\x00" * 10
+        pkts, stats = read_pcap_bytes_with_stats(hdr + rec_arp + trunc_rec)
+        self.assertEqual(len(pkts), 0)
+        self.assertEqual(stats.unsupported_packets, 1)
+        self.assertEqual(stats.truncated_records, 1)
+
+    def test_flow_bidirectional_expiration_and_out_of_order(self) -> None:
+        tracker = FlowTracker(flow_timeout_sec=10.0, active_timeout_sec=30.0)
+        p1 = PacketRecord(100.0, "10.0.0.1", "10.0.0.2", 50000, 80, "TCP", 60, tcp_flags=0x02)
+        p2 = PacketRecord(100.5, "10.0.0.2", "10.0.0.1", 80, 50000, "TCP", 60, tcp_flags=0x12)
+        p_ooo = PacketRecord(100.2, "10.0.0.1", "10.0.0.2", 50000, 80, "TCP", 52, tcp_flags=0x10)
+        f1 = tracker.update(p1)
+        f2 = tracker.update(p2)
+        f3 = tracker.update(p_ooo)
+        self.assertEqual(f1.flow_id, f2.flow_id)
+        self.assertEqual(f3.fwd_packets, 2)
+        self.assertEqual(f3.bwd_packets, 1)
+        self.assertEqual(tracker.out_of_order_packets, 1)
+
+        # Idle timeout expiration
+        p_late = PacketRecord(115.0, "10.0.0.1", "10.0.0.2", 50000, 80, "TCP", 60, tcp_flags=0x02)
+        f_late = tracker.update(p_late)
+        self.assertEqual(f_late.packet_count, 1)
+        self.assertGreaterEqual(tracker.expired_flows, 1)
+
+
+class TestCorrelationAnomalyAndReports(unittest.TestCase):
+    def test_tcp_flags_and_false_positive_resilience(self) -> None:
+        tracker = FlowTracker()
+        sig = SignatureDetector()
+        ano = AnomalyDetector()
+
+        fin_pkt = PacketRecord(100.0, "10.0.0.5", "10.0.0.10", 44444, 22, "TCP", 54, tcp_flags=0x01)
+        f = tracker.update(fin_pkt)
+        out = sig.evaluate(fin_pkt, f)
+        self.assertTrue(any(a.rule_or_model == "SIG-SCAN-FIN" for a in out.alerts))
+
+        # Normal HTTPS flow should not trigger false positives
+        gen = TrafficGenerator(seed=123)
+        for p in gen.generate_normal_burst(200.0, count=8, encrypted=True):
+            fl = tracker.update(p)
+            self.assertFalse(sig.evaluate(p, fl).is_intrusion)
+            self.assertFalse(ano.evaluate(p, fl).is_intrusion)
+
+    def test_isolation_forest_small_calibration_and_correlation(self) -> None:
+        ano = AnomalyDetector(n_trees=12, sample_size=128)
+        small_vecs = [_extract_vector(f) for f in []]
+        # Fit on fewer vectors than sample_size (20 < 128)
+        vecs = [(1.5, 6.0, 0.5, 0.4, 1.0, 1.0, 1.6, 4.5, 0.3, 1.0) for _ in range(20)]
+        ano.fit_vectors(vecs)
+        self.assertTrue(ano.initialized)
+        status = ano.get_status()
+        self.assertEqual(status["configuration"]["effective_sample_size"], 20)
+
+        # Noisy-OR correlation
+        joint = noisy_or_confidence(0.9, 0.8)
+        self.assertAlmostEqual(joint, 0.98, places=4)
+
+        tracker = FlowTracker()
+        sig = SignatureDetector()
+        pkt = PacketRecord(300.0, "172.16.0.9", "192.168.1.5", 45000, 80, "TCP", 60, tcp_flags=0x29)
+        fl = tracker.update(pkt)
+        so = sig.evaluate(pkt, fl)
+        ao = ano.evaluate(pkt, fl)
+        corr = correlate_outcomes(pkt, fl, so, ao)
+        self.assertEqual(corr.status, AssessmentStatus.CORRELATED_SUSPICIOUS)
+        self.assertIsNotNone(corr.alert)
+
+    def test_report_generation(self) -> None:
+        sample = {
+            "packet_count": 42,
+            "total_bytes": 4096,
+            "encrypted_packets": 10,
+            "flow_count": 5,
+            "class_counts": {"NORMAL": 40, "SCAN": 2},
+            "rule_hits": {"SIG-SCAN-XMAS": 2},
+            "alerts": [
+                {
+                    "alert_id": "sig-1234",
+                    "timestamp": 1700000000.0,
+                    "engine": "SIGNATURE",
+                    "assessment_type": "SIGNATURE_MATCH",
+                    "severity": "HIGH",
+                    "predicted_class": "SCAN",
+                    "rule_or_model": "SIG-SCAN-XMAS",
+                    "confidence": 0.98,
+                    "score": 0.98,
+                    "src_ip": "10.0.0.1",
+                    "src_port": 40000,
+                    "dst_ip": "10.0.0.2",
+                    "dst_port": 80,
+                    "protocol": "TCP",
+                    "is_encrypted": False,
+                    "what_detected": "Potential TCP XMAS Stealth Scan",
+                    "reason": "XMAS flags",
+                    "evidence": ["flags=FIN|PSH|URG"],
+                    "recommended_action": "Check source host",
+                }
+            ],
+        }
+        rep = build_json_report(sample, filename="test.pcap")
+        self.assertEqual(rep["summary"]["total_alerts"], 1)
+        self.assertGreater(len(rep["limitations_and_warnings"]), 0)
+        csv_bytes = build_csv_report_bytes(sample)
+        self.assertIn(b"SIG-SCAN-XMAS", csv_bytes)
 
 
 if __name__ == "__main__":

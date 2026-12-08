@@ -1,308 +1,613 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NIDS Sentinel — Console d'analyse réseau</title>
+  <meta name="theme-color" content="#F6DCE5" />
+  <title>NIDS Sentinel | Intelligent Network Security</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="shortcut icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark">NIDS</span>
-      <div class="brand-sep" aria-hidden="true"></div>
-      <div>
-        <h1>NIDS Sentinel</h1>
-        <p class="subtitle">Paquets et flux · Signatures / Anomalies · Trafic TLS</p>
+  <div class="app-shell">
+    <!-- SIDEBAR NAVIGATION -->
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-brand">
+        <img src="/logo.svg" alt="NIDS Sentinel Logo" class="brand-logo" width="38" height="38" />
+        <div class="brand-text">
+          <span class="brand-name">NIDS Sentinel</span>
+          <span class="brand-tag">Security Research Lab</span>
+        </div>
       </div>
-    </div>
-    <div class="header-status">
-      <span id="sse-status" class="pill pill-live">● Flux SSE actif</span>
-      <nav class="tabs" role="tablist">
-        <button class="tab active" data-tab="realtime">Temps réel</button>
-        <button class="tab" data-tab="benchmark">Benchmark chiffré</button>
-        <button class="tab" data-tab="pcap">Analyse PCAP</button>
+
+      <nav class="nav-list" role="tablist">
+        <button class="nav-item active" data-tab="realtime" role="tab" aria-selected="true">
+          <span class="nav-dot"></span>
+          <span>Security Overview</span>
+        </button>
+        <button class="nav-item" data-tab="threats" role="tab" aria-selected="false">
+          <span class="nav-dot"></span>
+          <span>Threat Monitoring</span>
+          <span id="nav-alert-count" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="benchmark" role="tab" aria-selected="false">
+          <span class="nav-dot"></span>
+          <span>TLS Benchmark</span>
+        </button>
+        <button class="nav-item" data-tab="pcap" role="tab" aria-selected="false">
+          <span class="nav-dot"></span>
+          <span>PCAP Workspace</span>
+        </button>
       </nav>
-    </div>
-  </header>
 
-  <main class="container">
-    <!-- TAB 1: REALTIME -->
-    <section id="tab-realtime" class="tab-panel active">
-      <section class="control-bar card">
-        <div class="control-group">
-          <button id="btn-toggle-run" class="btn btn-primary">Pause</button>
-          <button id="btn-reset" class="btn btn-ghost">Réinitialiser</button>
-          <label class="switch-label">
-            <input type="checkbox" id="chk-encrypted" />
-            <span>Trafic chiffré (TLS 1.3)</span>
-          </label>
-          <label class="range-label">
-            Débit
-            <input type="range" id="rng-rate" min="0.5" max="3.0" step="0.5" value="1.0" />
-            <span id="rate-val" class="mono">1.0x</span>
-          </label>
+      <div class="sidebar-footer">
+        <div class="scope-card">
+          <div class="scope-title">Sensor Scope</div>
+          <p class="scope-note">
+            Passive IDS: inspects simulated telemetry &amp; offline <code>.pcap</code> captures. Does not block traffic or decrypt TLS payloads.
+          </p>
         </div>
-        <div class="control-group inject-group">
-          <span class="group-title">Injection :</span>
-          <button class="btn btn-normal" data-inject="normal">Normal</button>
-          <button class="btn btn-scan" data-inject="scan">Scan ports</button>
-          <button class="btn btn-dos" data-inject="dos">DoS</button>
-          <button class="btn btn-suspicious" data-inject="suspicious_beacon">Balise C2</button>
-          <button class="btn btn-suspicious" data-inject="suspicious_exfil">Exfiltration</button>
-          <button class="btn btn-suspicious" data-inject="suspicious_exploit">Exploit SQLi/RCE</button>
-        </div>
-      </section>
+        <button id="btn-theme-toggle" class="btn btn-ghost btn-full" type="button" title="Toggle Light / Dark Theme">
+          <span id="theme-label">Switch to Dark Theme</span>
+        </button>
+      </div>
+    </aside>
 
-      <section class="kpi-grid">
-        <div class="card kpi">
-          <span class="kpi-label">Paquets analysés</span>
-          <strong id="kpi-packets" class="kpi-value">0</strong>
-          <span id="kpi-bytes" class="kpi-sub">0 Ko traités</span>
+    <!-- MAIN CONTENT -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title">Security Overview &amp; Telemetry</h1>
+          <span class="topbar-sub">Dual-Engine Detection · Signature DPI &amp; Isolation Forest Anomaly</span>
         </div>
-        <div class="card kpi">
-          <span class="kpi-label">Part chiffrée (TLS)</span>
-          <strong id="kpi-enc-pct" class="kpi-value">0%</strong>
-          <span id="kpi-enc-sub" class="kpi-sub">0 chiffrés / 0 en clair</span>
+        <div class="topbar-right">
+          <span id="sse-status" class="status-pill status-live">
+            <span class="status-dot"></span>
+            SSE Connected
+          </span>
+          <span id="monitoring-pill" class="status-pill">Monitoring: Active</span>
+          <div class="export-group">
+            <a href="/api/report?format=json" class="btn btn-ghost btn-sm" download>Export JSON</a>
+            <a href="/api/report?format=csv" class="btn btn-ghost btn-sm" download>Export CSV</a>
+          </div>
         </div>
-        <div class="card kpi">
-          <span class="kpi-label">Signatures — Rappel / F1</span>
-          <strong id="kpi-sig-f1" class="kpi-value">0%</strong>
-          <span id="kpi-sig-sub" class="kpi-sub">Latence moy : 0 ms</span>
-        </div>
-        <div class="card kpi">
-          <span class="kpi-label">Anomalies — Rappel / F1</span>
-          <strong id="kpi-ano-f1" class="kpi-value">0%</strong>
-          <span id="kpi-ano-sub" class="kpi-sub">Latence moy : 0 ms</span>
-        </div>
-      </section>
+      </header>
 
-      <section class="charts-grid">
-        <div class="card chart-card wide">
-          <div class="card-header">
-            <h2>Trafic par fenêtre (0,5 s)</h2>
-            <div class="legend">
-              <span class="dot normal">Normal</span>
-              <span class="dot scan">Scan</span>
-              <span class="dot dos">DoS</span>
-              <span class="dot suspicious">Suspect</span>
-              <span class="dot score">Score anomalie</span>
+      <main class="container">
+        <!-- TAB 1: SECURITY OVERVIEW & ANALYTICS -->
+        <section id="tab-realtime" class="tab-panel active">
+          <!-- Control Bar -->
+          <section class="card control-bar">
+            <div class="control-group">
+              <button id="btn-toggle-run" class="btn btn-primary" type="button">Pause Stream</button>
+              <button id="btn-reset" class="btn btn-ghost" type="button">Reset Session</button>
+              <label class="switch-label">
+                <input type="checkbox" id="chk-encrypted" />
+                <span>TLS 1.3 Simulation</span>
+              </label>
+              <label class="range-label">
+                <span>Rate</span>
+                <input type="range" id="rng-rate" min="0.5" max="3.0" step="0.5" value="1.0" />
+                <span id="rate-val" class="mono">1.0x</span>
+              </label>
+            </div>
+            <div class="control-group inject-group">
+              <span class="group-title">Inject Scenario</span>
+              <button class="btn btn-inject btn-normal" data-inject="normal" type="button">Normal</button>
+              <button class="btn btn-inject btn-scan" data-inject="scan" type="button">Port Scan</button>
+              <button class="btn btn-inject btn-dos" data-inject="dos" type="button">DoS Flood</button>
+              <button class="btn btn-inject btn-suspicious" data-inject="suspicious_beacon" type="button">C2 Beacon</button>
+              <button class="btn btn-inject btn-suspicious" data-inject="suspicious_exfil" type="button">Exfiltration</button>
+              <button class="btn btn-inject btn-suspicious" data-inject="suspicious_exploit" type="button">SQLi / RCE</button>
+            </div>
+          </section>
+
+          <!-- A. Security Overview KPI Grid -->
+          <section class="kpi-grid-8" aria-label="Security Overview">
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">Packets Analyzed</span>
+                <span class="kpi-ind ind-lavender"></span>
+              </div>
+              <strong id="kpi-packets" class="kpi-value">0</strong>
+              <span id="kpi-bytes" class="kpi-sub">0.0 KB processed</span>
+            </div>
+
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">Network Flows</span>
+                <span class="kpi-ind ind-pink"></span>
+              </div>
+              <strong id="kpi-flows" class="kpi-value">0</strong>
+              <span id="kpi-flows-sub" class="kpi-sub">0 active flows</span>
+            </div>
+
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">Total Alerts</span>
+                <span class="kpi-ind ind-amber"></span>
+              </div>
+              <strong id="kpi-alerts" class="kpi-value">0</strong>
+              <span id="kpi-correlated-sub" class="kpi-sub">0 correlated</span>
+            </div>
+
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">Critical Alerts</span>
+                <span class="kpi-ind ind-red"></span>
+              </div>
+              <strong id="kpi-critical" class="kpi-value">0</strong>
+              <span id="kpi-critical-sub" class="kpi-sub">Requires triage</span>
+            </div>
+
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">High-Risk Flows</span>
+                <span class="kpi-ind ind-orange"></span>
+              </div>
+              <strong id="kpi-high-risk" class="kpi-value">0</strong>
+              <span id="kpi-enc-sub" class="kpi-sub">0% TLS encrypted</span>
+            </div>
+
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">Detection Rate</span>
+                <span class="kpi-ind ind-sage"></span>
+              </div>
+              <strong id="kpi-det-rate" class="kpi-value">N/A</strong>
+              <span id="kpi-det-sub" class="kpi-sub">Awaiting ground truth</span>
+            </div>
+
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">Monitoring Status</span>
+                <span class="kpi-ind ind-sage"></span>
+              </div>
+              <strong id="kpi-mon-status" class="kpi-value kpi-sm">ACTIVE</strong>
+              <span class="kpi-sub">Simulation + Offline PCAP</span>
+            </div>
+
+            <div class="card kpi">
+              <div class="kpi-head">
+                <span class="kpi-label">Last Analysis</span>
+                <span class="kpi-ind ind-mauve"></span>
+              </div>
+              <strong id="kpi-last-ts" class="kpi-value kpi-sm">N/A</strong>
+              <span id="kpi-err-sub" class="kpi-sub">0 processing errors</span>
+            </div>
+          </section>
+
+          <!-- C. Network Traffic Analytics -->
+          <section class="charts-grid">
+            <div class="card chart-card">
+              <div class="card-header">
+                <h2>Packet Volume &amp; Anomaly Score Over Time</h2>
+                <div class="legend">
+                  <span class="dot normal">Normal</span>
+                  <span class="dot scan">Scan</span>
+                  <span class="dot dos">DoS</span>
+                  <span class="dot suspicious">Suspicious</span>
+                  <span class="dot score">Anomaly Score</span>
+                </div>
+              </div>
+              <canvas id="canvas-timeline" width="840" height="240"></canvas>
+            </div>
+
+            <div class="card chart-card">
+              <div class="card-header">
+                <h2>Signature vs Anomaly Performance</h2>
+              </div>
+              <canvas id="canvas-compare" width="440" height="240"></canvas>
+            </div>
+          </section>
+
+          <section class="charts-grid-3">
+            <div class="card chart-card">
+              <div class="card-header">
+                <h2>Bytes Transferred Over Time</h2>
+              </div>
+              <canvas id="canvas-bytes" width="440" height="200"></canvas>
+            </div>
+
+            <div class="card chart-card">
+              <div class="card-header">
+                <h2>Protocol &amp; Traffic Distribution</h2>
+              </div>
+              <canvas id="canvas-classes" width="440" height="200"></canvas>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Engine Concordance</h2>
+              </div>
+              <div id="agreement-box" class="agreement-grid">
+                <div class="agree-item"><span>Both Detected</span><strong id="ag-both">0</strong></div>
+                <div class="agree-item"><span>Signature Only</span><strong id="ag-sig">0</strong></div>
+                <div class="agree-item"><span>Anomaly Only</span><strong id="ag-ano">0</strong></div>
+                <div class="agree-item"><span>Missed (FN)</span><strong id="ag-miss">0</strong></div>
+              </div>
+              <div class="card-sub-note">
+                Encrypted TLS payloads (C2 beacons, exfiltration, TLS floods) bypass cleartext DPI and are surfaced via flow metadata and Isolation Forest scoring.
+              </div>
+            </div>
+          </section>
+
+          <!-- Top Talkers & Ports -->
+          <section class="charts-grid-3">
+            <div class="card">
+              <div class="card-header"><h2>Top Source IPs</h2></div>
+              <ul id="list-top-src" class="rank-list"><li class="muted">No traffic yet</li></ul>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2>Top Destination IPs</h2></div>
+              <ul id="list-top-dst" class="rank-list"><li class="muted">No traffic yet</li></ul>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2>Most Targeted Ports</h2></div>
+              <ul id="list-top-ports" class="rank-list"><li class="muted">No traffic yet</li></ul>
+            </div>
+          </section>
+
+          <!-- D. Detection Engine Status & F. System Health -->
+          <section class="charts-grid-3">
+            <div class="card engine-card">
+              <div class="card-header">
+                <h2>Signature Detection Engine</h2>
+                <span id="eng-sig-status" class="badge b-OPERATIONAL">OPERATIONAL</span>
+              </div>
+              <dl class="kv-list">
+                <div><dt>Rule Catalog</dt><dd id="eng-sig-rules" class="mono">—</dd></div>
+                <div><dt>Total Detections</dt><dd id="eng-sig-hits" class="mono">0</dd></div>
+                <div><dt>Port Fan-Out Threshold</dt><dd id="eng-sig-fanout" class="mono">12 ports</dd></div>
+                <div><dt>SYN Flood Threshold</dt><dd id="eng-sig-syn" class="mono">55.0 SYN/s</dd></div>
+                <div><dt>Last Execution</dt><dd id="eng-sig-last" class="mono">N/A</dd></div>
+              </dl>
+            </div>
+
+            <div class="card engine-card">
+              <div class="card-header">
+                <h2>Anomaly Detection Engine</h2>
+                <span id="eng-ano-status" class="badge b-OPERATIONAL">OPERATIONAL</span>
+              </div>
+              <dl class="kv-list">
+                <div><dt>Model</dt><dd id="eng-ano-model" class="mono">—</dd></div>
+                <div><dt>Threshold</dt><dd id="eng-ano-thresh" class="mono">—</dd></div>
+                <div><dt>Forest Config</dt><dd id="eng-ano-cfg" class="mono">—</dd></div>
+                <div><dt>Total Detections</dt><dd id="eng-ano-hits" class="mono">0</dd></div>
+                <div><dt>Last Execution</dt><dd id="eng-ano-last" class="mono">N/A</dd></div>
+              </dl>
+            </div>
+
+            <div class="card engine-card">
+              <div class="card-header">
+                <h2>System Health</h2>
+                <span id="health-backend-badge" class="badge b-OPERATIONAL">ONLINE</span>
+              </div>
+              <dl class="kv-list">
+                <div><dt>Backend Availability</dt><dd id="health-backend" class="mono">Available</dd></div>
+                <div><dt>Monitoring State</dt><dd id="health-state" class="mono">ACTIVE</dd></div>
+                <div><dt>Processing Errors</dt><dd id="health-errors" class="mono">0</dd></div>
+                <div><dt>PCAP Status</dt><dd id="health-pcap" class="mono">NO_CAPTURE_LOADED</dd></div>
+                <div><dt>Last Successful Analysis</dt><dd id="health-last" class="mono">N/A</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <!-- Flow Table -->
+          <section class="card">
+            <div class="card-header">
+              <h2>Active Network Flows (5-Tuple &amp; Metadata)</h2>
+              <span class="muted">Real-time bidirectional flow statistics</span>
+            </div>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Flow</th>
+                    <th>Pkts / Rate</th>
+                    <th>TLS / SNI</th>
+                    <th>IAT CV</th>
+                    <th>SYN/ACK</th>
+                    <th>Signature</th>
+                    <th>Anomaly</th>
+                    <th>Priority</th>
+                  </tr>
+                </thead>
+                <tbody id="flows-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <!-- TAB 2: THREAT MONITORING & INVESTIGATION -->
+        <section id="tab-threats" class="tab-panel">
+          <section class="card filter-bar">
+            <div class="filter-group">
+              <label class="filter-field">
+                <span>Severity</span>
+                <select id="filter-severity" class="select-input">
+                  <option value="ALL">All Severities</option>
+                  <option value="CRITICAL">Critical</option>
+                  <option value="HIGH">High</option>
+                  <option value="MEDIUM">Medium</option>
+                  <option value="LOW">Low</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span>Category</span>
+                <select id="filter-category" class="select-input">
+                  <option value="ALL">All Categories</option>
+                  <option value="SCAN">Scan</option>
+                  <option value="DOS">DoS</option>
+                  <option value="SUSPICIOUS">Suspicious</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span>Protocol</span>
+                <select id="filter-protocol" class="select-input">
+                  <option value="ALL">All Protocols</option>
+                  <option value="TCP">TCP</option>
+                  <option value="UDP">UDP</option>
+                  <option value="ICMP">ICMP</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span>Engine</span>
+                <select id="filter-engine" class="select-input">
+                  <option value="ALL">All Engines</option>
+                  <option value="SIGNATURE">Signature</option>
+                  <option value="ANOMALY">Anomaly</option>
+                  <option value="CORRELATION">Correlated</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span>Time Range</span>
+                <select id="filter-timerange" class="select-input">
+                  <option value="ALL">All Recent</option>
+                  <option value="60">Last 1 min</option>
+                  <option value="300">Last 5 min</option>
+                  <option value="900">Last 15 min</option>
+                </select>
+              </label>
+            </div>
+            <span id="threat-count-label" class="mono muted">0 events shown</span>
+          </section>
+
+          <section class="threat-layout">
+            <div class="card">
+              <div class="card-header">
+                <h2>Recent Security Events</h2>
+                <span class="muted">Select an event to inspect evidence and analyst guidance</span>
+              </div>
+              <div class="table-scroll table-tall">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Event</th>
+                      <th>Severity</th>
+                      <th>Category</th>
+                      <th>Source → Destination</th>
+                      <th>Proto</th>
+                      <th>Engine</th>
+                      <th>Score</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="alerts-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Investigation Detail Panel -->
+            <aside id="investigation-panel" class="card investigation-panel">
+              <div class="card-header">
+                <h2>Analyst Investigation Panel</h2>
+                <span id="inv-badge" class="badge">SELECT EVENT</span>
+              </div>
+              <div id="inv-empty" class="inv-empty">
+                Click any security alert in the table to inspect its detection rationale, contributing features, evidence, and recommended next steps.
+              </div>
+              <div id="inv-content" class="inv-content hidden">
+                <div class="inv-section">
+                  <div class="inv-label">What Was Detected</div>
+                  <div id="inv-what" class="inv-title"></div>
+                </div>
+                <div class="inv-grid">
+                  <div><span class="inv-label">Host / Flow</span><div id="inv-flow" class="mono"></div></div>
+                  <div><span class="inv-label">Engine &amp; Rule/Model</span><div id="inv-engine" class="mono"></div></div>
+                  <div><span class="inv-label">Confidence / Score</span><div id="inv-conf" class="mono"></div></div>
+                  <div><span class="inv-label">Assessment Type</span><div id="inv-assess" class="mono"></div></div>
+                </div>
+                <div class="inv-section">
+                  <div class="inv-label">Why Considered Suspicious</div>
+                  <p id="inv-reason" class="inv-text"></p>
+                </div>
+                <div class="inv-section">
+                  <div class="inv-label">Contributing Features</div>
+                  <ul id="inv-features" class="inv-list"></ul>
+                </div>
+                <div class="inv-section">
+                  <div class="inv-label">Observed Evidence</div>
+                  <ul id="inv-evidence" class="inv-list"></ul>
+                </div>
+                <div class="inv-section inv-action-box">
+                  <div class="inv-label">Recommended Next Step</div>
+                  <p id="inv-action" class="inv-text"></p>
+                </div>
+              </div>
+            </aside>
+          </section>
+        </section>
+
+        <!-- TAB 3: ENCRYPTED BENCHMARK -->
+        <section id="tab-benchmark" class="tab-panel">
+          <div class="card benchmark-header">
+            <div>
+              <h2>Cleartext vs. TLS Encrypted Detection Benchmark</h2>
+              <p class="muted">
+                Measures Precision, Recall, F1-Score, False Positive Rate (FPR), throughput, and p95 latency across equivalent cleartext and TLS-encrypted scenarios.
+              </p>
+            </div>
+            <div class="bench-actions">
+              <label class="bench-label">
+                <span>Rounds</span>
+                <input type="number" id="bench-rounds" value="18" min="6" max="40" class="num-input" />
+              </label>
+              <button id="btn-run-benchmark" class="btn btn-primary" type="button">Run Benchmark</button>
             </div>
           </div>
-          <canvas id="canvas-timeline" width="840" height="240"></canvas>
-        </div>
 
-        <div class="card chart-card">
-          <div class="card-header">
-            <h2>Signatures vs Anomalies</h2>
+          <div class="kpi-grid">
+            <div class="card kpi">
+              <span class="kpi-label">Signature Recall (Clear → TLS)</span>
+              <strong id="b-sig-drop" class="kpi-value">—</strong>
+              <span id="b-sig-drop-sub" class="kpi-sub">Awaiting execution</span>
+            </div>
+            <div class="card kpi">
+              <span class="kpi-label">Anomaly Recall (Clear → TLS)</span>
+              <strong id="b-ano-delta" class="kpi-value">—</strong>
+              <span id="b-ano-delta-sub" class="kpi-sub">Flow-metadata resilient</span>
+            </div>
+            <div class="card kpi">
+              <span class="kpi-label">Cleartext Throughput</span>
+              <strong id="b-clear-pps" class="kpi-value">—</strong>
+              <span id="b-clear-mbps" class="kpi-sub">—</span>
+            </div>
+            <div class="card kpi">
+              <span class="kpi-label">Encrypted TLS Throughput</span>
+              <strong id="b-enc-pps" class="kpi-value">—</strong>
+              <span id="b-enc-mbps" class="kpi-sub">—</span>
+            </div>
           </div>
-          <canvas id="canvas-compare" width="440" height="240"></canvas>
-        </div>
-      </section>
 
-      <section class="charts-grid-secondary">
-        <div class="card chart-card">
-          <div class="card-header">
-            <h2>Répartition classes et protocoles</h2>
+          <div class="charts-grid-2">
+            <div class="card chart-card">
+              <div class="card-header"><h2>Overall Recall: Cleartext vs. Encrypted TLS</h2></div>
+              <canvas id="canvas-bench-recall" width="560" height="250"></canvas>
+            </div>
+            <div class="card chart-card">
+              <div class="card-header"><h2>Per-Class Recall Under TLS Encryption</h2></div>
+              <canvas id="canvas-bench-classes" width="560" height="250"></canvas>
+            </div>
           </div>
-          <canvas id="canvas-classes" width="420" height="205"></canvas>
-        </div>
 
-        <div class="card">
-          <div class="card-header">
-            <h2>Concordance des moteurs</h2>
+          <div class="card">
+            <div class="card-header"><h2>Benchmark Metrics Breakdown</h2></div>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Configuration</th>
+                    <th>Precision</th>
+                    <th>Recall</th>
+                    <th>F1-Score</th>
+                    <th>FPR</th>
+                    <th>Avg Latency (ms)</th>
+                    <th>p95 Latency (ms)</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-tbody"></tbody>
+              </table>
+            </div>
           </div>
-          <div id="agreement-box" class="agreement-grid">
-            <div class="agree-item"><span>Détectés par les deux</span><strong id="ag-both">0</strong></div>
-            <div class="agree-item"><span>Signatures seules</span><strong id="ag-sig">0</strong></div>
-            <div class="agree-item"><span>Anomalies seules</span><strong id="ag-ano">0</strong></div>
-            <div class="agree-item"><span>Non détectés (FN)</span><strong id="ag-miss">0</strong></div>
+        </section>
+
+        <!-- TAB 4: PCAP ANALYSIS WORKSPACE -->
+        <section id="tab-pcap" class="tab-panel">
+          <div class="card pcap-box">
+            <div>
+              <h2>Offline PCAP Analysis Workspace</h2>
+              <p class="muted">
+                Upload an Ethernet/IPv4 <code>.pcap</code> capture (max 16 MB) to reconstruct bidirectional flows, extract TLS metadata (SNI, JA3), correlate detections, and export reports.
+              </p>
+            </div>
+            <div class="pcap-actions">
+              <a href="/api/sample-pcap" class="btn btn-ghost" download>Download Sample .pcap</a>
+              <label class="btn btn-primary file-btn">
+                Upload .pcap File
+                <input type="file" id="pcap-file" accept=".pcap,.cap" hidden />
+              </label>
+            </div>
           </div>
-          <div class="card-sub-note">
-            Les charges chiffrées (balises C2, exfiltration, inondation TLS) restent opaques pour les règles DPI et sont repérées via les métadonnées de flux.
+
+          <div id="pcap-status-banner" class="card pcap-status hidden"></div>
+
+          <div id="pcap-results" class="pcap-results hidden">
+            <div class="kpi-grid-5">
+              <div class="card kpi"><span class="kpi-label">Packets Parsed</span><strong id="p-pkts" class="kpi-value">0</strong></div>
+              <div class="card kpi"><span class="kpi-label">TLS Encrypted</span><strong id="p-enc" class="kpi-value">0</strong></div>
+              <div class="card kpi"><span class="kpi-label">Flows Built</span><strong id="p-flows" class="kpi-value">0</strong></div>
+              <div class="card kpi"><span class="kpi-label">Total Alerts</span><strong id="p-alerts" class="kpi-value">0</strong></div>
+              <div class="card kpi"><span class="kpi-label">Correlated</span><strong id="p-corr" class="kpi-value">0</strong></div>
+            </div>
+
+            <div class="card pcap-export-bar">
+              <div>
+                <strong id="p-filename" class="mono">capture.pcap</strong>
+                <span id="p-parse-diag" class="muted"></span>
+              </div>
+              <div class="pcap-actions">
+                <a href="/api/pcap-report?format=json" class="btn btn-ghost btn-sm" download>Export Report (JSON)</a>
+                <a href="/api/pcap-report?format=csv" class="btn btn-ghost btn-sm" download>Export Report (CSV)</a>
+              </div>
+            </div>
+
+            <div class="charts-grid-3">
+              <div class="card">
+                <div class="card-header"><h2>PCAP Top Source IPs</h2></div>
+                <ul id="p-top-src" class="rank-list"></ul>
+              </div>
+              <div class="card">
+                <div class="card-header"><h2>PCAP Top Destination IPs</h2></div>
+                <ul id="p-top-dst" class="rank-list"></ul>
+              </div>
+              <div class="card">
+                <div class="card-header"><h2>PCAP Top Targeted Ports</h2></div>
+                <ul id="p-top-ports" class="rank-list"></ul>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Capture Alerts</h2>
+                <span class="muted">Click any alert to open it in the Investigation Panel</span>
+              </div>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Engine</th>
+                      <th>Severity</th>
+                      <th>Category</th>
+                      <th>Rule / Model</th>
+                      <th>Flow</th>
+                      <th>TLS</th>
+                      <th>Explanation</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pcap-alerts-tbody"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
-        </div>
-      </section>
+        </section>
+      </main>
 
-      <section class="tables-grid">
-        <div class="card">
-          <div class="card-header">
-            <h2>Journal des alertes</h2>
-            <select id="filter-engine" class="select-input">
-              <option value="ALL">Tous les moteurs</option>
-              <option value="SIGNATURE">Signatures</option>
-              <option value="ANOMALY">Anomalies</option>
-            </select>
-          </div>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Moteur</th>
-                  <th>Classe</th>
-                  <th>Règle / Modèle</th>
-                  <th>Flux</th>
-                  <th>TLS</th>
-                  <th>Motif</th>
-                </tr>
-              </thead>
-              <tbody id="alerts-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h2>Flux actifs (5-tuple et métadonnées)</h2>
-          </div>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Flux</th>
-                  <th>Pkts / PPS</th>
-                  <th>Chiffrement / SNI</th>
-                  <th>IAT CV</th>
-                  <th>Verdict SIG</th>
-                  <th>Verdict ANO</th>
-                </tr>
-              </thead>
-              <tbody id="flows-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-    </section>
-
-    <!-- TAB 2: ENCRYPTED BENCHMARK -->
-    <section id="tab-benchmark" class="tab-panel">
-      <div class="card benchmark-header">
-        <div>
-          <h2>Comparatif trafic en clair vs trafic chiffré (TLS 1.2/1.3)</h2>
-          <p class="muted">
-            Mesure la précision, le rappel, le score F1, le taux de faux positifs, le débit et la latence p95 sur des scénarios équivalents en clair et sous TLS.
-          </p>
-        </div>
-        <div class="bench-actions">
-          <label class="bench-label">Tours :
-            <input type="number" id="bench-rounds" value="18" min="6" max="40" class="num-input" />
-          </label>
-          <button id="btn-run-benchmark" class="btn btn-primary">Lancer le benchmark</button>
-        </div>
-      </div>
-
-      <div id="bench-summary-grid" class="kpi-grid">
-        <div class="card kpi">
-          <span class="kpi-label">Rappel Signatures (Clair → Chiffré)</span>
-          <strong id="b-sig-drop" class="kpi-value">—</strong>
-          <span id="b-sig-drop-sub" class="kpi-sub">En attente d'exécution</span>
-        </div>
-        <div class="card kpi">
-          <span class="kpi-label">Rappel Anomalies (Clair → Chiffré)</span>
-          <strong id="b-ano-delta" class="kpi-value">—</strong>
-          <span id="b-ano-delta-sub" class="kpi-sub">Basé sur les métadonnées de flux</span>
-        </div>
-        <div class="card kpi">
-          <span class="kpi-label">Débit traitement (Clair)</span>
-          <strong id="b-clear-pps" class="kpi-value">—</strong>
-          <span id="b-clear-mbps" class="kpi-sub">—</span>
-        </div>
-        <div class="card kpi">
-          <span class="kpi-label">Débit traitement (Chiffré TLS)</span>
-          <strong id="b-enc-pps" class="kpi-value">—</strong>
-          <span id="b-enc-mbps" class="kpi-sub">—</span>
-        </div>
-      </div>
-
-      <div class="charts-grid">
-        <div class="card chart-card">
-          <div class="card-header"><h2>Rappel global : clair vs chiffré</h2></div>
-          <canvas id="canvas-bench-recall" width="560" height="250"></canvas>
-        </div>
-        <div class="card chart-card">
-          <div class="card-header"><h2>Rappel par classe en trafic chiffré</h2></div>
-          <canvas id="canvas-bench-classes" width="560" height="250"></canvas>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header"><h2>Détail des métriques</h2></div>
-        <div class="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Configuration</th>
-                <th>Précision</th>
-                <th>Rappel</th>
-                <th>F1-Score</th>
-                <th>FPR</th>
-                <th>Latence moy (ms)</th>
-                <th>Latence p95 (ms)</th>
-              </tr>
-            </thead>
-            <tbody id="bench-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 3: PCAP ANALYZER -->
-    <section id="tab-pcap" class="tab-panel">
-      <div class="card pcap-box">
-        <div>
-          <h2>Inspection d'une capture libpcap (.pcap)</h2>
-          <p class="muted">
-            Chargez un fichier Ethernet/IPv4 <code>.pcap</code> pour reconstruire les flux, extraire les champs TLS (SNI, JA3) et comparer les alertes des deux moteurs.
-          </p>
-        </div>
-        <div class="pcap-actions">
-          <a href="/api/sample-pcap" class="btn btn-ghost">Télécharger un exemple .pcap</a>
-          <label class="btn btn-primary file-btn">
-            Importer un fichier .pcap
-            <input type="file" id="pcap-file" accept=".pcap,.cap" hidden />
-          </label>
-        </div>
-      </div>
-
-      <div id="pcap-results" class="pcap-results hidden">
-        <div class="kpi-grid">
-          <div class="card kpi"><span class="kpi-label">Paquets lus</span><strong id="p-pkts" class="kpi-value">0</strong></div>
-          <div class="card kpi"><span class="kpi-label">Paquets chiffrés TLS</span><strong id="p-enc" class="kpi-value">0</strong></div>
-          <div class="card kpi"><span class="kpi-label">Flux reconstruits</span><strong id="p-flows" class="kpi-value">0</strong></div>
-          <div class="card kpi"><span class="kpi-label">Alertes générées</span><strong id="p-alerts" class="kpi-value">0</strong></div>
-        </div>
-        <div class="card">
-          <div class="card-header"><h2>Alertes relevées dans la capture</h2></div>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Moteur</th>
-                  <th>Classe</th>
-                  <th>Règle / Modèle</th>
-                  <th>Flux</th>
-                  <th>TLS</th>
-                  <th>Motif</th>
-                </tr>
-              </thead>
-              <tbody id="pcap-alerts-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <footer class="footer">
-    <span>NIDS Sentinel</span>
-    <span class="footer-sep">·</span>
-    <span class="mono">v1.0.0</span>
-    <span class="footer-sep">·</span>
-    <span class="mono">2026-11-29</span>
-  </footer>
+      <footer class="footer">
+        <span>NIDS Sentinel</span>
+        <span class="footer-sep">·</span>
+        <span class="mono">v1.1.0</span>
+        <span class="footer-sep">·</span>
+        <span>Passive Network Intrusion Detection System</span>
+      </footer>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

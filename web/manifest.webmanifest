@@ -1,0 +1,16 @@
+{
+  "name": "NIDS Sentinel | Intelligent Network Security",
+  "short_name": "NIDS Sentinel",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFF8EE",
+  "theme_color": "#F6DCE5",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

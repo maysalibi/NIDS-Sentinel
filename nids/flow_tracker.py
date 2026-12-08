@@ -44,35 +44,59 @@ class _FlowAccumulator:
     rst_count: int = 0
     fin_count: int = 0
     is_encrypted: bool = False
+    tls_version: str = ""
     tls_sni: str = ""
     tls_ja3: str = ""
-    lengths: list[int] = field(default_factory=list)
-    iats: list[float] = field(default_factory=list)
-    entropies: list[float] = field(default_factory=list)
+    tls_cipher_count: int = 0
+    lengths: deque[int] = field(default_factory=lambda: deque(maxlen=256))
+    iats: deque[float] = field(default_factory=lambda: deque(maxlen=256))
+    entropies: deque[float] = field(default_factory=lambda: deque(maxlen=64))
     ground_truth: TrafficClass | None = None
 
 
 class FlowTracker:
     """Tracks active 5-tuple flows and per-host sliding-window behavioral features."""
 
-    def __init__(self, window_sec: float = 5.0, flow_timeout_sec: float = 60.0, max_flows: int = 10000) -> None:
+    def __init__(
+        self,
+        window_sec: float = 5.0,
+        flow_timeout_sec: float = 60.0,
+        active_timeout_sec: float = 300.0,
+        max_flows: int = 10000,
+    ) -> None:
         self.window_sec = window_sec
         self.flow_timeout_sec = flow_timeout_sec
+        self.active_timeout_sec = active_timeout_sec
         self.max_flows = max_flows
         self._flows: dict[tuple[str, str, int, int, str], _FlowAccumulator] = {}
         self._host_events: dict[str, deque[tuple[float, str, int, bool]]] = {}
         self._last_gc_ts: float = 0.0
+        self.expired_flows: int = 0
+        self.out_of_order_packets: int = 0
 
     def reset(self) -> None:
         self._flows.clear()
         self._host_events.clear()
         self._last_gc_ts = 0.0
+        self.expired_flows = 0
+        self.out_of_order_packets = 0
+
+    @property
+    def active_flow_count(self) -> int:
+        return len(self._flows)
 
     def update(self, pkt: PacketRecord) -> FlowFeatures:
         """Ingest one packet and return updated FlowFeatures for its flow."""
         key = pkt.flow_key
         acc = self._flows.get(key)
-        if acc is None or (pkt.timestamp - acc.last_time) > self.flow_timeout_sec:
+        if acc is not None:
+            idle_expired = (pkt.timestamp - acc.last_time) > self.flow_timeout_sec
+            active_expired = (pkt.timestamp - acc.start_time) > self.active_timeout_sec
+            if idle_expired or active_expired:
+                self.expired_flows += 1
+                acc = None
+
+        if acc is None:
             flow_id = f"{pkt.src_ip}:{pkt.src_port}->{pkt.dst_ip}:{pkt.dst_port}/{pkt.protocol}"
             acc = _FlowAccumulator(
                 flow_id=flow_id,
@@ -87,10 +111,11 @@ class FlowTracker:
             self._flows[key] = acc
 
         if acc.packet_count > 0:
-            iat = max(0.0, pkt.timestamp - acc.last_time)
-            acc.iats.append(iat)
-            if len(acc.iats) > 256:
-                acc.iats.pop(0)
+            if pkt.timestamp >= acc.last_time:
+                acc.iats.append(pkt.timestamp - acc.last_time)
+            else:
+                self.out_of_order_packets += 1
+                acc.start_time = min(acc.start_time, pkt.timestamp)
 
         acc.last_time = max(acc.last_time, pkt.timestamp)
         acc.packet_count += 1
@@ -115,22 +140,22 @@ class FlowTracker:
         if pkt.is_encrypted:
             acc.is_encrypted = True
         if pkt.tls:
+            if pkt.tls.version and not acc.tls_version:
+                acc.tls_version = pkt.tls.version
             if pkt.tls.sni:
                 acc.tls_sni = pkt.tls.sni
             if pkt.tls.ja3_hash:
                 acc.tls_ja3 = pkt.tls.ja3_hash
+            if pkt.tls.cipher_count > 0:
+                acc.tls_cipher_count = pkt.tls.cipher_count
 
         if pkt.ground_truth is not None:
             acc.ground_truth = pkt.ground_truth
 
         acc.lengths.append(pkt.length)
-        if len(acc.lengths) > 256:
-            acc.lengths.pop(0)
 
         if pkt.payload:
             acc.entropies.append(shannon_entropy(pkt.payload))
-            if len(acc.entropies) > 64:
-                acc.entropies.pop(0)
 
         # Update sliding-window host events for pkt.src_ip
         is_pure_syn = (pkt.tcp_flags & 0x02) != 0 and (pkt.tcp_flags & 0x10) == 0
@@ -223,6 +248,8 @@ class FlowTracker:
             host_packet_rate=host_pkt_rate,
             host_syn_rate=host_syn_rate,
             ground_truth=acc.ground_truth,
+            tls_version=acc.tls_version,
+            tls_cipher_count=acc.tls_cipher_count,
         )
 
     def _evict_stale(self, now: float) -> None:
@@ -230,7 +257,14 @@ class FlowTracker:
         stale_keys = [k for k, f in self._flows.items() if (now - f.last_time) > self.flow_timeout_sec]
         for k in stale_keys:
             del self._flows[k]
+            self.expired_flows += 1
         if len(self._flows) > self.max_flows:
             ordered = sorted(self._flows.items(), key=lambda kv: kv[1].last_time)
             for k, _ in ordered[: len(self._flows) - self.max_flows]:
                 del self._flows[k]
+                self.expired_flows += 1
+        # Evict stale host sliding windows to prevent unbounded memory growth
+        host_cutoff = now - max(self.window_sec * 2.0, 10.0)
+        stale_hosts = [h for h, q in self._host_events.items() if not q or q[-1][0] < host_cutoff]
+        for h in stale_hosts:
+            del self._host_events[h]

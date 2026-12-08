@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import random
 import time
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from .models import (
+    AssessmentStatus,
     DetectionAlert,
     EngineOutcome,
     EngineType,
@@ -16,6 +19,21 @@ from .models import (
     PacketRecord,
     Severity,
     TrafficClass,
+)
+
+logger = logging.getLogger(__name__)
+
+FEATURE_NAMES: tuple[str, ...] = (
+    "log_packets_per_sec",
+    "log_bytes_per_sec",
+    "syn_ack_ratio",
+    "upload_download_ratio",
+    "host_unique_dst_ports",
+    "host_unique_dst_ips",
+    "log_host_packet_rate",
+    "payload_entropy",
+    "norm_avg_packet_size",
+    "iat_cv",
 )
 
 
@@ -154,6 +172,8 @@ def _default_baseline_vectors(seed: int = 42) -> list[tuple[float, ...]]:
 class AnomalyDetector:
     """Unsupervised Isolation Forest + statistical & behavioral metadata anomaly engine."""
 
+    MODEL_VERSION = "IFOREST-BEHAVIORAL-V1.1"
+
     def __init__(
         self,
         n_trees: int = 24,
@@ -164,20 +184,60 @@ class AnomalyDetector:
         self.n_trees = n_trees
         self.sample_size = sample_size
         self.threshold = threshold
+        self.seed = seed
         self._rng = random.Random(seed)
         self._trees: list[_ITreeNode] = []
         self._means: list[float] = []
         self._stds: list[float] = []
-        self.fit_vectors(_default_baseline_vectors(seed))
+        self._effective_sample_size: int = sample_size
+        self.calibration_samples: int = 0
+        self.last_fit_ts: float | None = None
+        self.last_execution_ts: float | None = None
+        self.total_detections: int = 0
+        self.initialized: bool = False
+        self.init_error: str | None = None
+        try:
+            self.fit_vectors(_default_baseline_vectors(seed))
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            self.initialized = False
+            self.init_error = str(exc)
+            logger.exception("Failed to initialize AnomalyDetector: %s", exc)
+
+    def reset_stats(self) -> None:
+        self.total_detections = 0
+        self.last_execution_ts = None
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "engine": "ANOMALY",
+            "status": "OPERATIONAL" if self.initialized and self._trees else "FAILED",
+            "initialized": self.initialized,
+            "init_error": self.init_error,
+            "model_version": self.MODEL_VERSION,
+            "total_detections": self.total_detections,
+            "last_execution_ts": self.last_execution_ts,
+            "last_fit_ts": self.last_fit_ts,
+            "configuration": {
+                "n_trees": self.n_trees,
+                "sample_size": self.sample_size,
+                "effective_sample_size": self._effective_sample_size,
+                "threshold": self.threshold,
+                "seed": self.seed,
+                "calibration_samples": self.calibration_samples,
+                "feature_count": len(FEATURE_NAMES),
+            },
+        }
 
     def fit_flows(self, normal_flows: list[FlowFeatures]) -> None:
         """Calibrate Isolation Forest and Z-score stats on verified normal flows."""
         vectors = [_extract_vector(f) for f in normal_flows]
         if len(vectors) < 16:
-            vectors.extend(_default_baseline_vectors(42))
+            vectors.extend(_default_baseline_vectors(self.seed))
         self.fit_vectors(vectors)
 
     def fit_vectors(self, vectors: list[tuple[float, ...]]) -> None:
+        if not vectors:
+            raise ValueError("Cannot fit Isolation Forest on empty vector list")
         dim = len(vectors[0])
         n = len(vectors)
         means = [sum(v[i] for v in vectors) / n for i in range(dim)]
@@ -187,34 +247,54 @@ class AnomalyDetector:
         ]
         self._means = means
         self._stds = stds
+        self._effective_sample_size = min(self.sample_size, n)
 
-        max_depth = math.ceil(math.log2(max(2, self.sample_size)))
+        max_depth = math.ceil(math.log2(max(2, self._effective_sample_size)))
         self._trees = []
         for _ in range(self.n_trees):
-            sub = self._rng.sample(vectors, min(self.sample_size, n))
+            sub = self._rng.sample(vectors, self._effective_sample_size)
             self._trees.append(_build_itree(sub, 0, max_depth, self._rng))
+
+        self.calibration_samples = n
+        self.last_fit_ts = time.time()
+        self.initialized = True
+        self.init_error = None
 
     def isolation_score(self, vec: tuple[float, ...]) -> float:
         """Return Isolation Forest anomaly score in [0.0, 1.0]."""
         if not self._trees:
             return 0.0
         avg_path = sum(_path_length(tree, vec, 0) for tree in self._trees) / len(self._trees)
-        cn = _c_factor(self.sample_size)
+        cn = _c_factor(self._effective_sample_size)
         if cn <= 0:
             return 0.0
         return 2.0 ** (-avg_path / cn)
 
+    def _feature_zscores(self, vec: tuple[float, ...]) -> list[tuple[str, float, float]]:
+        """Return (feature_name, raw_value, signed_zscore) for all features."""
+        if not self._means or not self._stds:
+            return []
+        out: list[tuple[str, float, float]] = []
+        for i, name in enumerate(FEATURE_NAMES):
+            z = (vec[i] - self._means[i]) / self._stds[i]
+            out.append((name, vec[i], z))
+        return out
+
     def _max_zscore(self, vec: tuple[float, ...]) -> float:
         # Focus Z-score on rate, fan-out, asymmetry, and syn/ack features (indices 0..6)
+        if not self._means or not self._stds:
+            return 0.0
         return max(abs(vec[i] - self._means[i]) / self._stds[i] for i in range(7))
 
     def evaluate(self, pkt: PacketRecord, flow: FlowFeatures) -> EngineOutcome:
         t0 = time.perf_counter()
+        self.last_execution_ts = time.time()
         vec = _extract_vector(flow)
         if_score = self.isolation_score(vec)
         z_max = self._max_zscore(vec)
 
         reasons: list[str] = []
+        evidence: list[str] = []
         candidate_class = TrafficClass.NORMAL
         behavioral_boost = 0.0
 
@@ -223,12 +303,14 @@ class AnomalyDetector:
             candidate_class = TrafficClass.SCAN
             behavioral_boost = max(behavioral_boost, min(0.45, 0.16 + 0.025 * max(flow.host_unique_dst_ports, flow.host_unique_dst_ips)))
             reasons.append(
-                f"Dispersion anormale ({flow.host_unique_dst_ports} ports, {flow.host_unique_dst_ips} hôtes)"
+                f"Abnormal host fan-out ({flow.host_unique_dst_ports} dst ports, {flow.host_unique_dst_ips} dst IPs)"
             )
+            evidence.append(f"Unique dst ports={flow.host_unique_dst_ports}, unique dst IPs={flow.host_unique_dst_ips}")
         elif pkt.protocol == "TCP" and ((pkt.tcp_flags & 0x29) == 0x29 or (pkt.tcp_flags == 0 and len(pkt.payload) == 0)):
             candidate_class = TrafficClass.SCAN
             behavioral_boost = max(behavioral_boost, 0.35)
-            reasons.append("Combinaison inhabituelle de drapeaux TCP")
+            reasons.append(f"Unusual TCP flag combination ({pkt.flags_str()})")
+            evidence.append(f"TCP flags={pkt.flags_str()} (0x{pkt.tcp_flags:02x})")
 
         # 2. DoS behavior (volumetric rate / SYN-ACK imbalance — works on TLS & cleartext floods)
         if (
@@ -240,7 +322,10 @@ class AnomalyDetector:
                 candidate_class = TrafficClass.DOS
             behavioral_boost = max(behavioral_boost, min(0.48, 0.22 + 0.04 * math.log1p(flow.host_packet_rate)))
             reasons.append(
-                f"Pic volumétrique / asymétrie ({flow.packets_per_sec:.1f} pkt/s, flux hôte {flow.host_packet_rate:.1f}/s)"
+                f"Volumetric spike / asymmetry ({flow.packets_per_sec:.1f} pkt/s, host rate {flow.host_packet_rate:.1f}/s)"
+            )
+            evidence.append(
+                f"Flow rate={flow.packets_per_sec:.1f} pkt/s, host rate={flow.host_packet_rate:.1f} pkt/s, SYN/ACK={flow.syn_ack_ratio:.2f}"
             )
 
         # 3. Suspicious behavioral patterns (encryption-resilient metadata!)
@@ -250,8 +335,9 @@ class AnomalyDetector:
                 candidate_class = TrafficClass.SUSPICIOUS
             behavioral_boost = max(behavioral_boost, 0.36)
             reasons.append(
-                f"Balise périodique détectée (IAT={flow.iat_mean:.2f}s, CV={flow.iat_cv:.2f})"
+                f"Periodic beaconing cadence detected (IAT={flow.iat_mean:.2f}s, CV={flow.iat_cv:.2f})"
             )
+            evidence.append(f"IAT mean={flow.iat_mean:.3f}s, IAT CV={flow.iat_cv:.3f} (low jitter)")
 
         # 3b. Data Exfiltration (strong upload asymmetry + substantial outbound volume)
         if flow.upload_download_ratio >= 5.0 and flow.fwd_bytes >= 2200:
@@ -259,8 +345,9 @@ class AnomalyDetector:
                 candidate_class = TrafficClass.SUSPICIOUS
             behavioral_boost = max(behavioral_boost, 0.36)
             reasons.append(
-                f"Asymétrie d'envoi suspecte (ratio upload/download={flow.upload_download_ratio:.1f}, {flow.fwd_bytes} B)"
+                f"Outbound data asymmetry (upload/download ratio={flow.upload_download_ratio:.1f}, {flow.fwd_bytes} B sent)"
             )
+            evidence.append(f"Upload/download ratio={flow.upload_download_ratio:.2f}, fwd_bytes={flow.fwd_bytes}")
 
         # 3c. Anomalous TLS / unusual encrypted port / high entropy non-TLS cleartext tunnel
         if flow.is_encrypted and pkt.tls and not pkt.tls.is_application_data:
@@ -268,18 +355,21 @@ class AnomalyDetector:
                 if candidate_class == TrafficClass.NORMAL:
                     candidate_class = TrafficClass.SUSPICIOUS
                 behavioral_boost = max(behavioral_boost, 0.26)
-                reasons.append("ClientHello TLS sur port 443 sans extension SNI")
+                reasons.append("TLS ClientHello on port 443 without SNI extension")
+                evidence.append("Missing SNI on TCP/443 ClientHello")
             elif pkt.tls.cipher_count > 0 and pkt.tls.cipher_count <= 2:
                 if candidate_class == TrafficClass.NORMAL:
                     candidate_class = TrafficClass.SUSPICIOUS
                 behavioral_boost = max(behavioral_boost, 0.24)
-                reasons.append(f"Profil TLS minimaliste inhabituel ({pkt.tls.cipher_count} suites)")
+                reasons.append(f"Minimalist TLS cipher profile ({pkt.tls.cipher_count} suites)")
+                evidence.append(f"TLS cipher_count={pkt.tls.cipher_count}")
 
         if not flow.is_encrypted and flow.payload_entropy >= 7.2 and flow.byte_count >= 600:
             if candidate_class == TrafficClass.NORMAL:
                 candidate_class = TrafficClass.SUSPICIOUS
             behavioral_boost = max(behavioral_boost, 0.28)
-            reasons.append(f"Entropie élevée hors TLS ({flow.payload_entropy:.2f} bits/octet)")
+            reasons.append(f"High payload entropy outside TLS ({flow.payload_entropy:.2f} bits/byte)")
+            evidence.append(f"Payload Shannon entropy={flow.payload_entropy:.2f} bits/byte")
 
         # Combine Isolation Forest score, Z-score pressure, and behavioral signals
         z_component = min(0.30, max(0.0, (z_max - 2.3) * 0.06))
@@ -288,17 +378,31 @@ class AnomalyDetector:
         is_anomaly = combined_score >= self.threshold or behavioral_boost >= 0.34
         if is_anomaly and candidate_class == TrafficClass.NORMAL:
             candidate_class = TrafficClass.SUSPICIOUS
-            reasons.append(f"Score Isolation Forest élevé ({if_score:.2f}, Z-max={z_max:.1f})")
+            reasons.append(f"Elevated Isolation Forest score (IF={if_score:.2f}, Z-max={z_max:.1f})")
 
         final_class = candidate_class if is_anomaly else TrafficClass.NORMAL
         alerts: list[DetectionAlert] = []
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         if is_anomaly:
+            self.total_detections += 1
             sev = (
                 Severity.CRITICAL if combined_score >= 0.80
                 else Severity.HIGH if combined_score >= 0.68
                 else Severity.MEDIUM
+            )
+            z_list = sorted(self._feature_zscores(vec), key=lambda x: abs(x[2]), reverse=True)[:3]
+            contributing = [
+                {"feature": name, "value": round(val, 3), "z_score": round(z, 2)}
+                for name, val, z in z_list
+            ]
+            evidence.insert(0, f"Isolation Forest={if_score:.3f}, Z-max={z_max:.2f}, combined={combined_score:.3f}")
+            next_action = (
+                "Inspect destination ports and verify if authorized scanning is occurring."
+                if final_class == TrafficClass.SCAN
+                else "Verify traffic volume against expected baseline and check target availability."
+                if final_class == TrafficClass.DOS
+                else "Review host process activity, TLS SNI/JA3 metadata, and flow periodicity; statistical anomaly does not confirm compromise."
             )
             alerts.append(
                 DetectionAlert(
@@ -307,7 +411,7 @@ class AnomalyDetector:
                     engine=EngineType.ANOMALY,
                     predicted_class=final_class,
                     severity=sev,
-                    rule_or_model="IFOREST-BEHAVIORAL-V1",
+                    rule_or_model=self.MODEL_VERSION,
                     confidence=round(min(0.99, combined_score), 3),
                     score=round(combined_score, 3),
                     src_ip=pkt.src_ip,
@@ -316,9 +420,14 @@ class AnomalyDetector:
                     dst_port=pkt.dst_port,
                     protocol=pkt.protocol,
                     is_encrypted=pkt.is_encrypted or flow.is_encrypted,
-                    reason=" ; ".join(reasons) if reasons else f"Dérive statistique (IF={if_score:.2f})",
+                    reason=" ; ".join(reasons) if reasons else f"Statistical drift (IF={if_score:.2f})",
                     flow_id=flow.flow_id,
                     latency_ms=latency_ms,
+                    what_detected=f"Statistical/Behavioral Anomaly ({final_class.value})",
+                    evidence=evidence,
+                    contributing_features=contributing,
+                    recommended_action=next_action,
+                    assessment_type=AssessmentStatus.STATISTICAL_ANOMALY.value,
                 )
             )
 
